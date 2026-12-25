@@ -1,0 +1,14 @@
+/.deps/
+/ipc
+/*.o
+/*.d
+/photos/
+*.jpg
+*.jpeg
+*.part-*
+
+/.ipc-secret*
+/videos/
+*.mkv
+*.part
+*.mkv.part-*
