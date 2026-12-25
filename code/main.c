@@ -51,6 +51,8 @@ struct media {
 
 static int display(const char *arg)
 {
+    if (getenv("IPC_GUI_SOCKET") && !strcmp(arg, "gui")) return 4;
+    if (getenv("IPC_GUI_SOCKET") && !strcmp(arg, "gui+web")) return 5;
     if (!strcmp(arg, "web")) return 1;
     if (!strcmp(arg, "hdmi")) return 2;
     if (!strcmp(arg, "both")) return 3;

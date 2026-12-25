@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -51,7 +52,15 @@ static int window_start(struct keys *k, int dry)
 
 int keys_start(struct keys *k, enum input_mode mode, int dry)
 {
-    *k = (struct keys){.fd = STDIN_FILENO};
+    *k = (struct keys){.fd = STDIN_FILENO, .mode = mode};
+    if (mode == CONTROL_PIPE) {
+        struct stat st;
+        if (fstat(k->fd, &st)) return -1;
+        if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return 0;
+        fprintf(stderr, "--pipe 仅接受上位机控制管道。\n");
+        errno = EINVAL;
+        return -1;
+    }
     if (mode == LOCAL_WINDOW) return window_start(k, dry);
     if (tcgetattr(k->fd, &k->saved)) {
         fprintf(stderr, "请在交互终端运行，或使用 --local 通过主机桌面控制。\n");
@@ -69,6 +78,7 @@ int keys_start(struct keys *k, enum input_mode mode, int dry)
 
 void keys_close(struct keys *k)
 {
+    if (k->mode == CONTROL_PIPE) return;
     if (k->child) {
         close(k->fd);
         // X11 失去响应也不能让退出一直等待。
@@ -179,9 +189,49 @@ static int window_update(struct keys *k, int64_t now)
     }
 }
 
+// QProcess 写入单字节方向作为心跳。失联先停车，等松键 S 后才允许恢复。
+// 一次读取只保留最新方向，但 S 必须生效，防止同一方向重新按下时跳过停止。
+static int pipe_update(struct keys *k, short revents, int64_t now)
+{
+    k->stop_first = 0;
+    if (k->dir != STOP && now >= k->expires) {
+        k->dir = STOP;
+        k->need_release = 1;
+        k->stop_first = 1;
+    }
+    if (revents & (POLLERR | POLLNVAL)) return -1;
+    if (!(revents & POLLIN)) return (revents & POLLHUP) ? 1 : 0;
+    unsigned char buf[64];
+    ssize_t n = read(k->fd, buf, sizeof buf);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) return 0;
+    if (!n) return 1;
+    if (n < 0 || (size_t)n == sizeof buf) return -1;
+    for (ssize_t i = 0; i < n; ++i) {
+        enum direction d;
+        switch (buf[i]) {
+        case 'Q': return 1;
+        case 'S':
+            k->dir = STOP;
+            k->stop_first = 1;
+            k->need_release = 0;
+            continue;
+        case 'U': d = UP; break;
+        case 'D': d = DOWN; break;
+        case 'L': d = LEFT; break;
+        case 'R': d = RIGHT; break;
+        default: return -1;
+        }
+        if (k->need_release) continue;
+        k->dir = d;
+        k->expires = now + 220;
+    }
+    return (revents & POLLHUP) ? 1 : 0;
+}
+
 int keys_update(struct keys *k, short revents)
 {
     int64_t now = gimbal_ms();
+    if (k->mode == CONTROL_PIPE) return pipe_update(k, revents, now);
     if (k->dir != STOP && now >= k->expires) k->dir = STOP;
     if (revents & POLLIN) {
         if (k->child) {

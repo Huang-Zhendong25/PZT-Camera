@@ -1,0 +1,8 @@
+<RCC>
+ <qresource prefix="/">
+  <file alias="logo.png">assets/logo.png</file>
+  <file>assets/caret-down.xpm</file>
+  <file>assets/caret-up.xpm</file>
+  <file>studio.qss</file>
+ </qresource>
+</RCC>

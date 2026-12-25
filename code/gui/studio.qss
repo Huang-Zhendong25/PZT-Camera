@@ -1,0 +1,52 @@
+QWidget { color:#19283b; font-size:14px; }
+QWidget#station,QDialog { background:#f1f4f8; }
+QFrame#card,QFrame#panel,QWidget#formPanel { background:white; border:1px solid #dbe2eb; border-radius:12px; }
+QFrame#top { background:white; border-bottom:1px solid #dbe2eb; }
+QFrame#foot { background:white; border-top:1px solid #dbe2eb; }
+QFrame#rule { background:#e5eaf0; border:none; }
+QLabel[role=title] { font-size:18px; font-weight:bold; }
+QLabel[role=section] { font-weight:bold; font-size:16px; }
+QLabel[role=muted] { color:#66778c; font-size:13px; }
+QLabel[role=small] { color:#6d7d90; font-size:12px; }
+QLabel#clock { color:#3e5167; font-family:"DejaVu Sans Mono"; font-size:14px; }
+QLabel#state { background:#f0f3f6; color:#566982; padding:6px 12px; border-radius:12px; font-size:13px; }
+QLabel#state[online=true] { background:#e4f6ee; color:#137452; }
+QPushButton, QComboBox, QSpinBox, QLineEdit {
+ border:1px solid #d7dfe8; background:white; border-radius:7px; padding:6px 10px;
+ min-height:20px; color:#273b52; }
+QComboBox {padding-right:16px;}
+QComboBox QAbstractItemView { background:white; selection-background-color:#dcf2f3; selection-color:#056169; }
+QPushButton:hover,QComboBox:hover,QSpinBox:hover,QLineEdit:focus { border-color:#60b6b5; background:#f4fbfb; }
+QPushButton:pressed { background:#dcefeb; }
+QPushButton[role=tool] { background:transparent; border:1px solid transparent; color:#405269; padding:6px 9px; }
+QPushButton[role=tool]:hover { background:#eff4f8; }
+QPushButton[role=primary] { background:#087c81; border-color:#087c81; color:white; font-weight:bold; }
+QPushButton[role=primary]:hover { background:#056e73; }
+QPushButton[role=primary]:pressed { background:#045459; }
+QPushButton[role=record] { background:#d42940; color:white; border-color:#d42940; font-weight:bold; }
+QPushButton[role=record]:hover { background:#b32135; border-color:#b32135; }
+QPushButton[role=secondary] { color:#066e73; border-color:#c2e2e3; background:#eefafa; }
+QPushButton[role=secondary]:hover { background:#dceff0; }
+QPushButton[role=dir] { background:#f3f6fa; border:1px solid #dbe3ed; padding:0px; }
+QPushButton[role=dir]:hover { background:#dbeeee; border-color:#86bebf; }
+QPushButton[role=stop] { padding:0px; border:1px solid #f0c6cb; background:#fff2f3; }
+QPushButton[role=stop]:hover { border-color:#de5366; }
+QPushButton[role=dir]:pressed,QPushButton[role=dir]:checked { background:#8edad8; border:1px solid #087c81; }
+QPushButton:disabled,QSpinBox:disabled,QComboBox:disabled,QLineEdit:disabled { background:#f2f4f7; border-color:#e6ebf1; color:#96a4b3; }
+QPushButton#record:disabled {background:#ecb3b9; color:white;}
+QCheckBox {spacing:7px; color:#445870; font-size:13px;}
+QCheckBox:disabled {color:#94a2b3;}
+QTabBar::tab { background:transparent; padding:10px 16px; color:#55697d; border-bottom:2px solid transparent; }
+QTabBar::tab:selected { color:#087c81; font-weight:bold; border-bottom-color:#087c81; }
+QScrollArea { border:none; background:transparent; }
+QListWidget,QTableWidget,QPlainTextEdit { background:white; outline:none; border:1px solid #dbe2eb; border-radius:7px; selection-background-color:#d9f4f1; selection-color:#055f62; }
+QHeaderView::section { background:#f0f4f8; color:#51657a; padding:8px; border:none; }
+QToolTip { background:#1b2e42; color:white; padding:5px; border:none; }
+QComboBox::drop-down { background: transparent; width:24px; border:none; }
+QComboBox::down-arrow,QSpinBox::down-arrow { image:url(:/assets/caret-down.xpm); width:9px; height:5px; }
+QSpinBox::up-arrow { image:url(:/assets/caret-up.xpm); width:9px; height:5px; }
+QSpinBox::up-button,QSpinBox::down-button { border:none; width:25px; background:transparent; }
+QSpinBox::up-button:hover,QSpinBox::down-button:hover { background:#d7eaee; }
+QPushButton[role=dir],QPushButton[role=stop] {min-height:42px; max-height:42px; min-width:60px; border-radius:10px;}
+QPushButton#preview,QPushButton#record,QPushButton#photo { min-height:29px; font-size:15px; }
+QPushButton#zoom-in,QPushButton#zoom-out,QPushButton#focus-in,QPushButton#focus-out { min-height:23px; }

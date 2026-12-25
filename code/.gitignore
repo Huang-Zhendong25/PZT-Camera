@@ -12,3 +12,7 @@
 *.mkv
 *.part
 *.mkv.part-*
+
+/.gui-build/
+/ipc_gui
+/branding/render

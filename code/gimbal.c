@@ -56,9 +56,11 @@ static void help(FILE *out)
 {
     fputs("独立云台  USB-RS485 / 9600 波特 / 8N1 / 地址 01\n"
           "  ./ipc gimbal list\n"
-          "  ./ipc gimbal keys [--local] [--interval 毫秒] [--port 设备] [--dry-run]\n"
+          "  ./ipc gimbal keys [--local|--pipe] [--interval 毫秒] [--port 设备] [--dry-run]\n"
           "    默认使用当前终端，--local 使用主机桌面键盘。方向键按住连发，默认 50 毫秒。\n"
           "    松键停止，空格停止，Ctrl+C 退出。无松键事件的终端采用 120 毫秒超时。\n"
+          "    --pipe 供上位机使用。READY 后输入 U/D/L/R 心跳，S 停止，Q 退出。\n"
+          "    管道 220 毫秒未续期自动停止，需先松键发 S，再重新按方向键。\n"
           "  ./ipc gimbal up|down|left|right [--count N] [--interval 毫秒] [--port 设备] [--dry-run]\n"
           "  ./ipc gimbal stop [--port 设备] [--dry-run]\n"
           "定次模式默认 1 帧、100 毫秒。第 N 帧后再等一个间隔，自动发送一帧停止。\n"
@@ -94,6 +96,7 @@ static int parse(int argc, char **argv, struct options *o)
         const char *key = argv[a];
         if (!strcmp(key, "--dry-run") && !o->dry) { o->dry = 1; continue; }
         if (!strcmp(key, "--local") && o->mode == TERMINAL) { o->mode = LOCAL_WINDOW; continue; }
+        if (!strcmp(key, "--pipe") && o->mode == TERMINAL) { o->mode = CONTROL_PIPE; continue; }
         if (++a == argc) return 0;
         const char *v = argv[a];
         if (!strcmp(key, "--port") && !o->port && v[0] == '/') {
@@ -363,7 +366,9 @@ static int drive_keys(int fd, int listener, struct keys *keys, unsigned interval
     enum direction active = STOP;
     int64_t next = 0;
     unsigned sent = 0;
-    while (!interrupted) {
+    // 到达这里时串口已配置并上锁，外部 stop 通道也已建立。
+    if (keys->mode == CONTROL_PIPE && (puts("READY") == EOF || fflush(stdout))) failed = 1;
+    while (!failed && !interrupted) {
         int64_t left = next - gimbal_ms();
         int wait = active == STOP || left > 10 ? 10 : left > 0 ? (int)left : 0;
         if (poll(p, 3, wait) < 0) {
@@ -377,7 +382,7 @@ static int drive_keys(int fd, int listener, struct keys *keys, unsigned interval
             failed = result < 0;
             break;
         }
-        if (active != STOP && keys->dir != active) {
+        if (active != STOP && (keys->dir != active || keys->stop_first)) {
             if (fd >= 0 && send_frame(fd,STOP)) { failed = 1; break; }
             if (fd < 0) {
                 printf("本次 %u 帧，松键或换向停止\n",sent);
@@ -472,12 +477,14 @@ int gimbal_main(int argc, char **argv)
     for (size_t i = 0; i < sizeof signals/sizeof signals[0]; ++i)
         if (sigaction(signals[i], &sa, NULL)) return 1;
     signal(SIGPIPE, SIG_IGN);
-    printf("独立云台  %s  9600 8N1\n", o.dry ? "仅演练，不打开串口" : path);
-    fflush(stdout);
-    if (o.mode == BURST) return run_port(path, st.st_rdev, &o, NULL);
-    printf("%s键盘控制，间隔 %u ms。方向键按住运动，空格停止，Ctrl+C 退出。\n",
-           o.mode == LOCAL_WINDOW ? "主机桌面窗口" : "当前终端", o.interval);
-    fflush(stdout);
+    if (o.mode != CONTROL_PIPE) {
+        printf("独立云台  %s  9600 8N1\n", o.dry ? "仅演练，不打开串口" : path);
+        fflush(stdout);
+        if (o.mode == BURST) return run_port(path, st.st_rdev, &o, NULL);
+        printf("%s键盘控制，间隔 %u ms。方向键按住运动，空格停止，Ctrl+C 退出。\n",
+               o.mode == LOCAL_WINDOW ? "主机桌面窗口" : "当前终端", o.interval);
+        fflush(stdout);
+    }
     struct keys keys;
     if (keys_start(&keys, o.mode, o.dry)) { perror("键盘初始化失败"); return 1; }
     int rc = o.dry ? drive_keys(-1,-1,&keys,o.interval) : run_port(path,st.st_rdev,&o,&keys);

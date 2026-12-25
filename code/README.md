@@ -2,6 +2,51 @@
 
 在 Windows 的 VS Code 中连接 `ec3588`，选择远程文件夹 `/home/firefly/LUSTER/Camera/code`，在远程终端运行以下命令。程序通过 eth1 访问 `192.168.1.168:80`，核对 MAC `bc:07:18:03:c2:f5`。当前主机已具备编译和运行所需组件。
 
+## LUSTER凌云光上位机
+
+在 EC-I3588J 的图形桌面终端或 VS Code 的 Remote SSH 终端执行以下命令。已经编译完成时，直接运行最后一行即可。
+
+```bash
+cd /home/firefly/LUSTER/Camera/code
+make studio
+./ipc_gui
+```
+
+- **显示位置** 默认使用当前图形会话。未设置 DISPLAY 和 WAYLAND_DISPLAY 时程序尝试使用主机的 X11 桌面 `:0`。若 SSH 启用了 X11 转发但希望在主机上显示，执行 `DISPLAY=:0 ./ipc_gui`。本地需有可用桌面和显示器。F11 切换全屏。
+- **设备** 启动时检测 eth1 相机并列出 USB 串口。不会自动开启预览、控制镜头或打开云台串口。点击顶部刷新可重新检测。若相机未就绪，请先检查相机供电、接线和 eth1 的 IP，再用 `./ipc check` 核对。需要密码的接口沿用现有 CLI 凭据文件。新机器请先在终端执行 `./ipc passwd save`。
+- **预览和录像** 预览使用辅码流。录像默认保存主码流，按需改为辅码流。时长填秒数，0 表示手动停止。预览中开始录像会先结束原预览进程，再以边录边看模式启动，过渡时可能短暂黑屏。收到首个有效关键帧后才显示红色 REC。停止录像后，如之前正在预览，会恢复单独预览。查看运行记录确认保存结果。关闭窗口会先确认并尝试收尾。
+- **Windows 浏览器预览** 在开始预览或录像前勾选“同步网页预览”。在 VS Code 转发 8088 端口，并在 Windows 浏览器访问转发地址。网页只显示画面，不接受控制指令。若只在 HDMI 查看，取消该选项可省去 JPEG 编码。
+- **拍照和文件** 录像期间也可以拍照。照片和录像保存在 `photos/`、`videos/`。影像库按时间列出完整文件，可双击调用桌面默认程序，或打开文件夹。中断后保留下来的临时片段请到文件夹查看。
+- **镜头控制** 单击拉远、拉近、聚焦，右上角的毫秒数为单次动作时间。停止镜头只发往相机。辅助聚焦取决于相机固件支持程度。
+- **独立云台** 核对端口确实连接云台，设好间隔并点“连接”。串口打开只能证明主机可以使用适配器。方向按钮或键盘方向键按住移动，松开、切走窗口或按空格停止。编辑数值时方向键归输入框使用。Ctrl+C 在控制窗口中可断开云台串口。连接时同一端口不能再启动第二个运动任务。另一终端可执行 `./ipc gimbal stop --port /dev/ttyUSB0`，按实际端口替换。
+- **设备设置** 可查询设备信息和时间、同步主机时间、调整拍照和编码参数。提交前弹窗复核，随后回读结果。预览或录像期间界面只允许查看设置。不要在其他终端并发写入设备设置。
+- **运行记录** 只保留当前进程最近的操作结果，未改系统日志。界面与命令行都可独立启动，没有新增常驻后台服务。
+
+### 开发和硬件加速
+
+界面使用 C++17、Qt 6 Widgets、CMake。每个命令由 QProcess 异步运行同目录的 `ipc`，无 shell 拼接。镜头和底座各有独立停止路径。云台使用持久管道，Qt 约每 60 毫秒发一次按键状态，串口端按设定的间隔发送动作。方向心跳空缺约 220 毫秒后尝试停止，需松开再按。掉电、拔线或强制杀死串口进程仍可能无法送出停止帧。
+
+录像独立封装收到的压缩视频数据。预览对 H.264、H.265 优先使用板端 GStreamer 的 mppvideodec 与硬件图像转换，预览尺寸限制在 1280 × 800 以内，保持宽高比，不限制录像分辨率。Qt 通过当前用户私有的本机 socket 接收 BGRX 帧，慢速显示可以丢弃过期预览帧。硬件插件缺失、初始化失败或持续没有图像时会尝试切换 FFmpeg 软件解码。实际启用的解码器显示在预览画面左下。
+
+本机单独运行原厂 GStreamer MPP 插件也出现过退出时的 mpp_frame_deinit 提示。模拟测试通过完整解码校验，但仍应实测相机流和长时间录像。需对比软件解码时，可用 `IPC_PREVIEW_SOFTWARE=1 ./ipc_gui` 或 `IPC_PREVIEW_SOFTWARE=1 ./ipc preview hdmi`。该变量只影响本次运行。
+
+- `make` 只构建命令行。 `make studio` 同时构建界面和命令行。切换到纯软件构建时先执行 `make clean` 再执行 `make WITH_MPP=0 studio`，切回时同样先清理再重新构建。
+- 本机已装 qt6-base-dev 和 cmake。GStreamer 开发包 libglib2.0-dev、libgstreamer1.0-dev 和 libgstreamer-plugins-base1.0-dev 已在工程 .deps/sysroot 下解包，未升级系统驱动。Makefile 也支持通过 pkg-config 找到系统开发包。
+- 在 code 中依次运行 `make test`、`make test-video`、`make test-preview-hw`、`make test-ui-video`。最后一项包含 `make test-ui` 的离屏交互回归和通过界面启动的硬解录像回环。测试使用模拟数据和伪终端。视频测试会共用端口和视频任务锁，请不要并行运行或与实际录像同时执行。
+
+### 公司静态 Logo 与恢复方法
+
+GUI 内置未改字样的 `gui/assets/logo.png`。启动位图 `branding/luster.bmp` 保留原厂 500 × 501、24 位、自上而下的 BMP 封装，黑色底，完整字标等比缩放后居中。设备树引用的 `/boot/logo.bmp` 和 `/boot/logo_kernel.bmp` 已替换。原始副本在主机 `/boot/luster-original/`。未修改内核、设备树、启动参数、动画或桌面壁纸。
+
+核对当前部署不需要写入。以下命令均在 code 中执行，两个 cmp 都没有输出且退出状态为 0 表示内容一致。
+
+```bash
+cmp branding/luster.bmp /boot/logo.bmp
+cmp branding/luster.bmp /boot/logo_kernel.bmp
+```
+
+只有需要恢复原厂静态图时才执行 `bash branding/boot-logo.sh restore`。重新生成和部署公司位图分别使用 `bash branding/boot-logo.sh build` 和 `bash branding/boot-logo.sh install`。安装和恢复会使用 sudo 写启动分区，脚本仅适用于本机已核实的原始位图，自动检查备份，不自动重启。请先结束录像、退出应用，待正常重启后观察实际显示。重新刷写启动分区可能覆盖图片和备份，请另存备份。
+
 ## 快速入门
 
 ```bash
@@ -195,6 +240,9 @@ cd /home/firefly/LUSTER/Camera/code
 | gimbal.c、gimbal.h | 独立底座云台的 USB 串口控制、帧间隔与停止处理 |
 | gimbal_keys.c、gimbal_keys.h、gimbal_window.c | 终端按键事件、超时保护与主机 X11 控制窗口 |
 | ptz.c、photo.c、video.c | PTZ 指令表、JPEG 保存、录像和双端预览 |
+| gui/ | Qt 6 图形界面、设备设置、视频帧接收与资源 |
+| mpp_preview.c、mpp_preview.h | GStreamer 硬件预览解码和输出帧校验 |
+| branding/ | 开机位图生成、安装与恢复 |
 | ../test_code | 模拟设备、回环视频、参数验证和实机只读查询脚本 |
 
 在 code 中执行 `make test` 运行回环、伪终端和按键测试。主机没有图形桌面时自动跳过窗口用例。`make test-video` 独立测试 RTSP 凭据转义、模拟视频定时录像、浏览器预览、手动停止和完整解码。请不要和实际录像同时运行。两组测试不访问相机。`python3 ../test_code/read_caps.py` 则会对真实相机做只读查询。

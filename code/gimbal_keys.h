@@ -6,10 +6,12 @@
 #include <sys/types.h>
 
 enum direction { STOP, UP, DOWN, LEFT, RIGHT };
-enum input_mode { BURST, TERMINAL, LOCAL_WINDOW };
+enum input_mode { BURST, TERMINAL, LOCAL_WINDOW, CONTROL_PIPE };
 
 struct keys {
     int fd;
+    enum input_mode mode;
+    int stop_first, need_release;
     pid_t child;
     enum direction dir;
     int64_t expires, probe, notice, repeat_by;

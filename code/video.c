@@ -1,4 +1,10 @@
 #include "video.h"
+#ifdef IPC_GSTREAMER
+#include "mpp_preview.h"
+#endif
+
+#include <endian.h>
+#include <pthread.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -196,7 +202,7 @@ static bool record_video(struct job *j, const char *url, const char *file, unsig
     if (!io) { av_free(buffer); goto done; }
     out->pb = io;
     out->flags |= AVFMT_FLAG_CUSTOM_IO;
-    if (avformat_write_header(out,NULL)<0) goto done;
+    if (avformat_write_header(out,NULL)<0 || io->error<0) goto done;
 
     int64_t initial = AV_NOPTS_VALUE, last = AV_NOPTS_VALUE;
     int64_t step = dst->avg_frame_rate.num > 0
@@ -277,7 +283,12 @@ done:
     if (io) av_freep(&io->buffer);
     avio_context_free(&io);
     avformat_close_input(&in);
-    if (fsync(fd)) ok = false;
+    // A second stop signal during finalization must not break a durable save.
+    while (fsync(fd)) {
+        if (errno == EINTR) continue;
+        perror("同步录像文件失败");
+        ok = false;
+    }
     if (close(fd)) ok = false;
     if (ok && renameat2(AT_FDCWD,temp,AT_FDCWD,file,RENAME_NOREPLACE)) {
         perror(file);
@@ -432,6 +443,128 @@ static void check_hdmi(void)
         fprintf(stderr,"未检测到 HDMI 显示器，预览窗口仍会在主机桌面 :0 打开。\n");
 }
 
+/* The GUI uses a private socket instead of decoding its own browser MJPEG.
+ * One frame in flight, one replaceable pending frame, no unbounded queue.
+ * The sender thread may wait on its socket, but neither RTSP nor the recording
+ * process ever waits for Qt to repaint/consume a frame. */
+struct gui_sender {
+    int fd;
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    bool stopped, ready;
+    uint8_t *pending;
+    size_t size;
+};
+
+static void *gui_write(void *arg)
+{
+    struct gui_sender *g = arg;
+    uint8_t *current = NULL;
+    pthread_mutex_lock(&g->lock);
+    while (!g->stopped) {
+        while (!g->ready && !g->stopped) pthread_cond_wait(&g->wake, &g->lock);
+        if (g->stopped) break;
+        uint8_t *swap = current;
+        current = g->pending;
+        g->pending = swap;
+        size_t length = g->size;
+        g->ready = false;
+        pthread_mutex_unlock(&g->lock);
+        size_t off = 0;
+        while (off < length) {
+            ssize_t n = send(g->fd,current+off,length-off,MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            off += (size_t)n;
+        }
+        pthread_mutex_lock(&g->lock);
+        if (off != length) g->stopped = true;
+    }
+    pthread_mutex_unlock(&g->lock);
+    free(current);
+    return NULL;
+}
+
+static bool gui_start(struct gui_sender *g)
+{
+    struct sockaddr_un a = {.sun_family=AF_UNIX};
+    const char *s = getenv("IPC_GUI_SOCKET");
+    if (!s || *s != '/' || strlen(s) >= sizeof a.sun_path) return false;
+    strcpy(a.sun_path,s);
+    int fd = socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
+    if (fd < 0) return false;
+    struct ucred peer;
+    socklen_t n = sizeof peer;
+    if (connect(fd,(struct sockaddr *)&a,sizeof a) ||
+        getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&n) || peer.uid!=getuid() ||
+        fcntl(fd,F_SETFL,0)<0) {
+        close(fd);
+        return false;
+    }
+    g->fd=fd;
+    if (pthread_create(&g->thread,NULL,gui_write,g)) {
+        close(fd);
+        g->fd=-1;
+        return false;
+    }
+    return true;
+}
+
+static bool gui_push(struct gui_sender *g, const XImage *img)
+{
+    const size_t line = img->width*4;
+    const size_t size = 12 + line*img->height;
+    pthread_mutex_lock(&g->lock);
+    if (g->stopped || (g->size && g->size != size)) {
+        pthread_mutex_unlock(&g->lock);
+        return false;
+    }
+    if (!g->pending) {
+        g->pending = malloc(size);
+        if (!g->pending) { pthread_mutex_unlock(&g->lock); return false; }
+        g->size = size;
+        uint32_t shape[2] = {htole32(img->width),htole32(img->height)};
+        memcpy(g->pending,"BGRX",4);
+        memcpy(g->pending+4,shape,8);
+    }
+    if (line == (size_t)img->bytes_per_line)
+        memcpy(g->pending+12,img->data,size-12);
+    else for (int y=0;y<img->height;y++)
+        memcpy(g->pending+12+y*line,img->data+(size_t)y*img->bytes_per_line,line);
+    g->ready=true;
+    pthread_cond_signal(&g->wake);
+    pthread_mutex_unlock(&g->lock);
+    return true;
+}
+
+static void gui_close(struct gui_sender *g)
+{
+    if (g->fd >= 0) {
+        pthread_mutex_lock(&g->lock);
+        g->stopped=true;
+        pthread_cond_signal(&g->wake);
+        pthread_mutex_unlock(&g->lock);
+        shutdown(g->fd,SHUT_RDWR);
+        pthread_join(g->thread,NULL);
+        close(g->fd);
+        free(g->pending);
+    }
+    pthread_cond_destroy(&g->wake);
+    pthread_mutex_destroy(&g->lock);
+}
+
+static bool preview_size(int w, int h, XImage *img)
+{
+    if (w<1 || h<1 || w>16384 || h>16384) return false;
+    if (w>1280) { h=h*1280/w; w=1280; }
+    if (h>800) { w=w*800/h; h=800; }
+    if (w<1 || h<1) return false;
+    img->width=w;
+    img->height=h;
+    return true;
+}
+
 static bool show_video(struct job *j, const char *url, unsigned seconds, unsigned outputs)
 {
     struct client clients[CLIENTS];
@@ -440,7 +573,10 @@ static bool show_video(struct job *j, const char *url, unsigned seconds, unsigne
     if (outputs&2) check_hdmi();
     Display *d = (outputs&2) ? XOpenDisplay(":0") : NULL;
     if ((outputs&2) && !d) fprintf(stderr,"无法打开主机桌面 :0。\n");
-    if (listener<0 && !d) return false;
+    struct gui_sender sender = {.fd=-1, .lock=PTHREAD_MUTEX_INITIALIZER,
+                                .wake=PTHREAD_COND_INITIALIZER};
+    bool gui = (outputs&4) && gui_start(&sender);
+    if ((outputs&4) && !gui) fprintf(stderr,"无法连接上位机，请通过图形界面启动。\n");
     Window win=0;
     Atom wmclose=0;
     bool ok=false;
@@ -449,35 +585,83 @@ static bool show_video(struct job *j, const char *url, unsigned seconds, unsigne
     AVPacket *pkt=av_packet_alloc();
     AVFrame *frame=av_frame_alloc();
     struct SwsContext *scale=NULL;
+    uint8_t *sw_pixels=NULL;
     XImage img={0};
+#ifdef IPC_GSTREAMER
+    struct mpp_preview *mp=NULL;
+#endif
+    if (listener<0 && !d && !gui) goto end;
     int idx=input_open(j,url,&in);
     if (idx<0 || !pkt || !frame) goto end;
     AVCodecParameters *cp=in->streams[idx]->codecpar;
-    const AVCodec *codec=avcodec_find_decoder(cp->codec_id);
-    if (!codec || !(decoder=avcodec_alloc_context3(codec)) ||
-        avcodec_parameters_to_context(decoder,cp)<0) goto end;
-    decoder->thread_count=2;
-    decoder->flags|=AV_CODEC_FLAG_LOW_DELAY;
-    if (avcodec_open2(decoder,codec,NULL)<0) goto end;
-
-    int frames=0;
+#ifdef IPC_GSTREAMER
+    if (preview_size(cp->width,cp->height,&img))
+        mp=mpp_preview_open(cp,img.width,img.height);
+#endif
+    int64_t frames=0;
+    // A stream can keep delivering packets while producing no usable images.
+    // Bound the software fallback as well as the wait for the next keyframe.
+    int64_t frame_deadline=av_gettime_relative()+15*SEC;
     for (;;) {
         if (stopping(j)) { ok=frames>0; break; }
-        j->timeout=av_gettime_relative()+7*SEC;
+        int64_t now=av_gettime_relative();
+        if (now>=frame_deadline) {
+            fprintf(stderr,"预览长时间未收到有效画面。\n");
+            break;
+        }
+        j->timeout=now+7*SEC;
+        if (frame_deadline<j->timeout) j->timeout=frame_deadline;
         av_packet_unref(pkt);
         if (av_read_frame(in,pkt)<0) { ok=frames>0 && stopping(j); break; }
-        if (pkt->stream_index!=idx || avcodec_send_packet(decoder,pkt)<0) continue;
-        while (avcodec_receive_frame(decoder,frame)==0) {
-            if (!img.data) {
-                int w=frame->width, h=frame->height;
-                if (w<1 || h<1) goto end;
-                if (w>1280) { h=h*1280/w; w=1280; }
-                if (h>800) { w=w*800/h; h=800; }
-                if (w<1 || h<1) goto end;
-                img.width=w; img.height=h;
-                img.data=calloc((size_t)(h+1),w*4);
-                if (!img.data) goto end;
+        if (pkt->stream_index!=idx) continue;
+        const uint8_t *hw_pixels=NULL;
+        int hw_pitch=0;
+#ifdef IPC_GSTREAMER
+        if (mp) {
+            int rc=mpp_preview_decode(mp,pkt,&hw_pixels,&hw_pitch);
+            if (!rc) continue;
+            if (rc<0) {
+                fprintf(stderr,"MPP 预览不可用，切换到软件解码。\n");
+                mpp_preview_close(mp);
+                mp=NULL;
+                hw_pixels=NULL;
+                frame_deadline=av_gettime_relative()+15*SEC;
+            } else if (!frames) puts("预览解码 MPP");
+        }
+#endif
+        if (!hw_pixels) {
+            if (!decoder) {
+                const AVCodec *codec=avcodec_find_decoder(cp->codec_id);
+                if (!codec || !(decoder=avcodec_alloc_context3(codec)) ||
+                    avcodec_parameters_to_context(decoder,cp)<0) goto end;
+                decoder->thread_count=2;
+                decoder->flags|=AV_CODEC_FLAG_LOW_DELAY;
+                if (avcodec_open2(decoder,codec,NULL)<0) goto end;
+                puts("预览解码 FFmpeg");
+                fflush(stdout);
+            }
+            if (avcodec_send_packet(decoder,pkt)<0) continue;
+        }
+        while (hw_pixels || avcodec_receive_frame(decoder,frame)==0) {
+            if (!frames && !hw_pixels && !preview_size(frame->width,frame->height,&img)) goto end;
+            int w=img.width, h=img.height;
+            if (hw_pixels) {
+                // The GStreamer buffer remains mapped until the next decode.
+                img.data=(char *)hw_pixels;
+                img.bytes_per_line=hw_pitch;
+            } else {
+                if (!sw_pixels && !(sw_pixels=calloc((size_t)(h+1),w*4))) goto end;
+                img.data=(char *)sw_pixels;
                 img.bytes_per_line=w*4;
+                scale=sws_getCachedContext(scale,frame->width,frame->height,frame->format,
+                         w,h,AV_PIX_FMT_BGR0,SWS_FAST_BILINEAR,NULL,NULL,NULL);
+                if (!scale) goto end;
+                uint8_t *pixels[4]={sw_pixels};
+                int stride[4]={img.bytes_per_line};
+                if (sws_scale(scale,(const uint8_t * const *)frame->data,frame->linesize,
+                              0,frame->height,pixels,stride)<=0) goto end;
+            }
+            if (!frames) {
                 if (d) {
                     int sc=DefaultScreen(d);
                     img.depth=DefaultDepth(d,sc);
@@ -497,21 +681,15 @@ static bool show_video(struct job *j, const char *url, unsigned seconds, unsigne
                 printf("正在预览 %d × %d\n",w,h);
                 fflush(stdout);
             }
-            scale=sws_getCachedContext(scale,frame->width,frame->height,frame->format,
-                     img.width,img.height,AV_PIX_FMT_BGR0,SWS_FAST_BILINEAR,NULL,NULL,NULL);
-            if (!scale) goto end;
-            uint8_t *pixels[4]={(uint8_t *)img.data};
-            int stride[4]={img.bytes_per_line};
-            if (sws_scale(scale,(const uint8_t * const *)frame->data,frame->linesize,
-                          0,frame->height,pixels,stride)<=0) goto end;
             frames++;
+            frame_deadline=av_gettime_relative()+15*SEC;
             while (d && XPending(d)) {
                 XEvent e;
                 XNextEvent(d,&e);
                 if ((e.type==ClientMessage && (Atom)e.xclient.data.l[0]==wmclose) ||
                     (e.type==KeyPress && XLookupKeysym(&e.xkey,0)==XK_Escape)) {
                     XDestroyWindow(d,win); XCloseDisplay(d); d=NULL;
-                    if (listener<0) { ok=true; goto end; }
+                    if (listener<0 && !gui) { ok=true; goto end; }
                 }
             }
             if (d) {
@@ -519,13 +697,22 @@ static bool show_video(struct job *j, const char *url, unsigned seconds, unsigne
                 XFlush(d);
             }
             if (listener>=0) web_frame(listener,clients,&img);
+            if (gui && !gui_push(&sender,&img)) {
+                gui=false;
+                if (listener<0 && !d) { ok=true; goto end; }
+            }
+            if (hw_pixels) break;
         }
     }
 end:
     for (int i=0;i<CLIENTS;i++) drop(clients+i);
     if (listener>=0) close(listener);
     if (d) XCloseDisplay(d);
-    free(img.data);
+    gui_close(&sender);
+#ifdef IPC_GSTREAMER
+    mpp_preview_close(mp);
+#endif
+    free(sw_pixels);
     sws_freeContext(scale);
     av_packet_free(&pkt);
     av_frame_free(&frame);
@@ -537,10 +724,38 @@ end:
     return ok;
 }
 
+/* Only the recorder's own preview child may be stopped here. Its frame sink
+ * or a stalled display driver must not hold the finished recording open. */
+static bool finish_preview(pid_t child)
+{
+    int status=0;
+    int64_t deadline=av_gettime_relative()+2*SEC;
+    bool requested=false, forced=false;
+    for (;;) {
+        pid_t result=waitpid(child,&status,WNOHANG);
+        if (result==child) return WIFEXITED(status) && WEXITSTATUS(status)==0;
+        if (result<0) {
+            if (errno==EINTR) continue;
+            return false;
+        }
+        if (!requested) {
+            kill(child,SIGINT);
+            requested=true;
+        }
+        if (av_gettime_relative()>=deadline) {
+            if (forced) return false;
+            kill(child,SIGKILL);
+            forced=true;
+            deadline=av_gettime_relative()+500000;
+        }
+        av_usleep(10000);
+    }
+}
+
 bool video_run(const char *record_url, const char *preview_url, const char *file,
                unsigned seconds, unsigned outputs, volatile sig_atomic_t *interrupted)
 {
-    if ((!preview_url && !record_url) || !interrupted || (preview_url && !(outputs&3)))
+    if ((!preview_url && !record_url) || !interrupted || (preview_url && !(outputs&7)))
         return false;
     struct sockaddr_un addr={0};
     socklen_t len=endpoint(&addr);
@@ -571,15 +786,8 @@ bool video_run(const char *record_url, const char *preview_url, const char *file
             if (child<0) perror("Preview fork");
         }
         ok=record_video(&j,record_url,file,seconds);
-        if (child>0) {
-            int status=0;
-            if (!waitpid(child,&status,WNOHANG)) {
-                kill(child,SIGINT);
-                while (waitpid(child,&status,0)<0 && errno==EINTR) {}
-            }
-            if (!WIFEXITED(status) || WEXITSTATUS(status))
-                fprintf(stderr,"预览意外结束，录像结果请单独核对。\n");
-        }
+        if (child>0 && !finish_preview(child))
+            fprintf(stderr,"预览意外结束，录像结果请单独核对。\n");
     }
     close(ctrl);
     avformat_network_deinit();
