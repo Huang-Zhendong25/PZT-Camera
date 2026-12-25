@@ -52,8 +52,10 @@ void Studio::readFrames()
     const uchar *px=reinterpret_cast<const uchar*>(packet.constData()+last);
     view->frame=QImage(px,w,h,w*4,QImage::Format_RGB32).copy();
     packet.remove(0,at);
+    const bool first=!received;
     view->live=true;received=true;
-    lastFrame.start();view->update();
+    if(first)requestFocus();
+    lastFrame.start();focusFrame();view->update();
 }
 
 void Studio::processLines(bool finish)
@@ -116,7 +118,7 @@ void Studio::stopMedia(Mode next)
 {
     follow=next;
     if(mode==Idle||stopping)return;
-    stopping=true;updateMedia();
+    cancelLens();stopping=true;updateMedia();
     report(mode==Record?"正在结束录像并保存文件…":"正在停止预览…");
     // Signal only our own worker. Another terminal may have acquired the lock.
     if(media.state()==QProcess::Running)media.terminate();
@@ -124,6 +126,7 @@ void Studio::stopMedia(Mode next)
 
 void Studio::mediaEnded(bool ok)
 {
+    cancelLens();
     processLines(true);
     if(channel){
         auto *peer=channel.data();channel.clear();peer->abort();peer->deleteLater();
@@ -139,7 +142,7 @@ void Studio::mediaEnded(bool ok)
     }
     if(prior==Record)resume=false;
     stopping=false;follow=Idle;mode=Idle;
-    view->frame={};view->live=false;view->writing=false;
+    view->frame={};view->detail={};view->live=false;view->writing=false;
     updateMedia();shutdownCheck();
     if(next!=Idle)startMedia(next);
 }

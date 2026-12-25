@@ -13,4 +13,8 @@ bool video_run(const char *record_url, const char *preview_url, const char *file
                unsigned seconds, unsigned outputs, volatile sig_atomic_t *interrupted);
 bool video_stop(void);
 
+/* Private Qt pipe. "AFY1" + LE32 width + LE32 height + LE64 CLOCK_MONOTONIC
+ * milliseconds at decode + packed Y plane of a quarter-size ROI. */
+bool video_focus_stream(const char *url, unsigned x, unsigned y, volatile sig_atomic_t *interrupted);
+
 #endif

@@ -96,6 +96,22 @@ Viewer::Viewer()
     setAttribute(Qt::WA_OpaquePaintEvent);
 }
 
+QRect Viewer::imageRect() const
+{
+    QRect r(QPoint(),frame.size().scaled(size(),Qt::KeepAspectRatio));
+    r.moveCenter(rect().center());return r;
+}
+
+void Viewer::mousePressEvent(QMouseEvent *e)
+{
+    if(e->button()==Qt::LeftButton && live && pick && !frame.isNull()){
+        const auto r=imageRect();
+        const auto p=e->position();
+        if(r.contains(p.toPoint()) && r.width()>0 && r.height()>0)
+            pick({(p.x()-r.x())/r.width(),(p.y()-r.y())/r.height()});
+    }
+}
+
 void Viewer::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
@@ -130,10 +146,16 @@ void Viewer::paintEvent(QPaintEvent *)
         p.drawText(QRect(20,base+35,w-40,26),Qt::AlignCenter,hint);
     }else{
         p.fillRect(rect(),Qt::black);
-        QSize sz=frame.size().scaled(size(),Qt::KeepAspectRatio);
-        QRect r(QPoint(0,0),sz);r.moveCenter(rect().center());
+        const QRect r=imageRect();
         p.setRenderHint(QPainter::SmoothPixmapTransform);
         p.drawImage(r,frame);
+        if(!focusArea.isEmpty()){
+            p.save();p.setClipRect(r);
+            p.translate(r.topLeft());p.scale(double(r.width())/frame.width(),double(r.height())/frame.height());
+            p.setBrush(Qt::NoBrush);p.setPen(QPen(QColor(0,0,0,110),3));
+            p.drawRoundedRect(focusArea,5,5);p.setPen(QPen(QColor("#53ebc4"),1.8));
+            p.drawRoundedRect(focusArea,5,5);p.restore();
+        }
     }
     QFont f=font();f.setPixelSize(13);f.setBold(false);p.setFont(f);
     auto badge=[&](QString text,int x,int y,QColor dot){
@@ -145,5 +167,20 @@ void Viewer::paintEvent(QPaintEvent *)
     };
     badge(live?"实时预览":"画面待机",16,16,live?"#46dfb6":"#8197aa");
     if(writing)badge("REC  "+duration,-1,16,"#ff4057");
+    if(live&&!detail.isNull()&&h>=270&&w>=420){
+        // A native crop makes subtle high-frequency changes visible even
+        // when the live substream is heavily downsampled.
+        const int side=qMin(200,qMin(h/3,w/4));
+        const int left=focusArea.center().x()>frame.width()*0.58?14:w-side-26;
+        QRect outer(left,h-side-92,side+12,side+40);
+        p.setPen(QPen(QColor("#76d8cc"),1));p.setBrush(QColor(8,24,38,230));
+        p.drawRoundedRect(outer,8,8);
+        const int crop=qMin(side,qMin(detail.width(),detail.height()));
+        p.drawImage(QRect(left+6,outer.y()+6,side,side),detail,
+                    QRect((detail.width()-crop)/2,(detail.height()-crop)/2,crop,crop));
+        p.setPen(Qt::white);
+        p.drawText(QRect(left+3,outer.y()+side+7,side+6,29),Qt::AlignCenter,
+                   p.fontMetrics().elidedText(detailText,Qt::ElideRight,side+3));
+    }
     if(live)badge(QString("%1 × %2   %3").arg(frame.width()).arg(frame.height()).arg(decoder),16,h-46,"#7cc7ff");
 }

@@ -37,5 +37,6 @@ bool camera_info(struct session *s);
 bool camera_unlocked(struct session *s);
 bool camera_snapshot(struct bytes *frame); // 成功时调用方释放 frame->data
 bool take_photo(const char *file);
+bool focus_sample(unsigned x, unsigned y);
 
 #endif

@@ -45,8 +45,8 @@ QWidget *Studio::makeTop()
     row->addWidget(screen);
     connect(checkBtn,&QPushButton::clicked,this,[this]{pollDevices(true);});
     connect(library,&QPushButton::clicked,this,&Studio::showLibrary);
-    connect(settingsBtn,&QPushButton::clicked,this,[this]{release();showSettings(this,ipc,mode!=Idle||movingLens);});
-    connect(screen,&QPushButton::clicked,this,[this]{release();if(isFullScreen())showMaximized();else showFullScreen();});
+    connect(settingsBtn,&QPushButton::clicked,this,[this]{cancelLens();release();showSettings(this,ipc,mode!=Idle||movingLens);});
+    connect(screen,&QPushButton::clicked,this,[this]{cancelLens();release();if(isFullScreen())showMaximized();else showFullScreen();});
     auto *key=new QShortcut(QKeySequence(Qt::Key_F11),this);
     connect(key,&QShortcut::activated,screen,&QPushButton::click);
     return w;
@@ -101,27 +101,37 @@ QWidget *Studio::makeControls()
     auto *lens=box();auto *lv=new QVBoxLayout(lens);
     lv->setContentsMargins(17,15,17,16);lv->setSpacing(11);
     auto *heading=section("lens","镜头控制");
-    step=choice("pulse",{"150 ms","250 ms","500 ms","800 ms","1000 ms"});
-    step->setCurrentIndex(1);step->setToolTip("一次变倍或对焦的持续时间");
-    heading->addWidget(step);lv->addLayout(heading);
+    autoFocus=new QCheckBox("自动聚焦");autoFocus->setObjectName("autoFocus");
+    autoFocus->setToolTip("画面稳定后自动对焦中心，也可点击目标。按 Esc 中止本轮，取消勾选可关闭自动调节。");
+    heading->addWidget(autoFocus);lv->addLayout(heading);
+    lensHint=textLabel("按住调节，松开停止","small");
+    lensHint->setObjectName("lensHint");lv->addWidget(lensHint);
+    lv->setSpacing(8);
     auto pair=[&](QString a,QString b,QString first,QString second){
         auto *h=new QHBoxLayout;
         for(int i:{0,1}){
             auto cmd=i?b:a;
             auto *btn=button(cmd," "+(i?second:first),cmd.startsWith("zoom")?(i?"plus":"minus"):"focus");
             btn->setMinimumHeight(24);h->addWidget(btn,1);lensButtons.append(btn);
-            connect(btn,&QPushButton::clicked,this,[this,cmd]{pulse(cmd);});
+            btn->setFocusPolicy(Qt::NoFocus);
+            btn->setAutoRepeat(false);
+            connect(btn,&QPushButton::pressed,this,[this,cmd,btn]{startLens(cmd,btn);});
+            connect(btn,&QPushButton::released,this,[this,btn]{
+                if(pendingLens==btn)pendingLens.clear();
+                if(heldButton==btn)endHold(true);
+            });
         }
         lv->addLayout(h);
     };
     pair("zoom-out","zoom-in","拉远","拉近");
     pair("focus-out","focus-in","聚焦 −","聚焦 +");
     auto *extra=new QHBoxLayout;
-    auto *autoBtn=button("autofocus","辅助聚焦",{},"secondary");lensButtons.append(autoBtn);
+    auto *autoBtn=button("autofocus","中心对焦","focus","secondary");lensButtons.append(autoBtn);
     auto *stopLens=button("lensStop","停止镜头");
     extra->addWidget(autoBtn,1);extra->addWidget(stopLens,1);lv->addLayout(extra);
-    connect(autoBtn,&QPushButton::clicked,this,[this]{pulse("autofocus");});
-    connect(stopLens,&QPushButton::clicked,this,[this]{pulse("stop");});
+    autoBtn->setToolTip("在实时预览的中心区域执行一次对焦");
+    connect(autoBtn,&QPushButton::clicked,this,[this]{startFocus({0.5,0.5});});
+    connect(stopLens,&QPushButton::pressed,this,&Studio::stopLens);
     tools->addWidget(lens);
     auto *base=box("panel");auto *v=new QVBoxLayout(base);
     v->setContentsMargins(17,16,17,14);v->setSpacing(11);

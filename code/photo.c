@@ -28,8 +28,21 @@ static void reject_warning(j_common_ptr c, int level)
     if (level < 0) invalid_jpeg(c);
 }
 
-// 只保留一行解码像素。任何解码告警（包括截断后的自动补齐）均视为失败。
-static bool verify_jpeg(const struct bytes *frame, unsigned *width, unsigned *height)
+struct focus_crop {
+    unsigned x, y, w, h;
+    unsigned char *pixels; // Owned by the caller, even after a libjpeg longjmp.
+};
+
+static unsigned crop_origin(unsigned normalized, unsigned total, unsigned span)
+{
+    unsigned center = (normalized * total + 5000U) / 10000U;
+    unsigned start = center > span / 2 ? center - span / 2 : 0;
+    return start > total - span ? total - span : start;
+}
+
+// 完整解码所有行。仅测焦时保留灰度选区，任何告警（包括截断后自动补齐）都拒绝输出。
+static bool verify_jpeg(const struct bytes *frame, unsigned *width, unsigned *height,
+                        struct focus_crop *crop)
 {
     const unsigned char *p = frame->data;
     if (frame->len < 4 || p[0] != 0xff || p[1] != 0xd8 ||
@@ -52,13 +65,32 @@ static bool verify_jpeg(const struct bytes *frame, unsigned *width, unsigned *he
     if (jpeg_read_header(c, TRUE) != JPEG_HEADER_OK ||
         (uint64_t)c->image_width * c->image_height > 64000000ULL)
         goto bad;
+    if (crop) {
+        if (c->image_width > 8192 || c->image_height > 8192 ||
+            c->image_width < 4 || c->image_height < 4) goto bad;
+        c->out_color_space = JCS_GRAYSCALE;
+    }
     if (!jpeg_start_decompress(c)) goto bad;
     *width = c->output_width;
     *height = c->output_height;
+    unsigned left = 0, top = 0;
+    if (crop) {
+        if (c->output_components != 1) goto bad;
+        crop->w = *width / 4;
+        crop->h = *height / 4;
+        left = crop_origin(crop->x, *width, crop->w);
+        top = crop_origin(crop->y, *height, crop->h);
+        crop->pixels = malloc((size_t)crop->w * crop->h);
+        if (!crop->pixels) goto bad;
+    }
     JSAMPARRAY row = (*c->mem->alloc_sarray)((j_common_ptr)c, JPOOL_IMAGE,
                             c->output_width * c->output_components, 1);
-    while (c->output_scanline < c->output_height)
+    while (c->output_scanline < c->output_height) {
+        unsigned y = c->output_scanline;
         if (jpeg_read_scanlines(c, row, 1) != 1) goto bad;
+        if (crop && y >= top && y < top + crop->h)
+            memcpy(crop->pixels + (size_t)(y - top) * crop->w, row[0] + left, crop->w);
+    }
     if (!jpeg_finish_decompress(c)) goto bad;
     jpeg_destroy_decompress(c);
     free(c);
@@ -67,6 +99,27 @@ bad:
     jpeg_destroy_decompress(c);
     free(c);
     return false;
+}
+
+// Internal stdout protocol for the Qt focus worker. No photo files are created.
+bool focus_sample(unsigned x, unsigned y)
+{
+    if (x > 10000 || y > 10000) return false;
+    struct bytes frame = {0};
+    struct focus_crop crop = {.x = x, .y = y};
+    unsigned width, height;
+    if (!camera_snapshot(&frame)) return false;
+    bool ok = verify_jpeg(&frame, &width, &height, &crop);
+    free(frame.data);
+    if (!ok) {
+        fprintf(stderr, "无法取得完整有效的聚焦采样图像。\n");
+    } else {
+        size_t bytes = (size_t)crop.w * crop.h;
+        ok = printf("P5\n%u %u\n255\n", crop.w, crop.h) > 0 &&
+             fwrite(crop.pixels, 1, bytes, stdout) == bytes && fflush(stdout) == 0;
+    }
+    free(crop.pixels);
+    return ok;
 }
 
 static bool default_path(char *path, size_t size)
@@ -150,7 +203,7 @@ bool take_photo(const char *file)
     struct bytes frame = {0};
     unsigned width, height;
     if (!camera_snapshot(&frame)) return false;
-    bool valid = verify_jpeg(&frame, &width, &height);
+    bool valid = verify_jpeg(&frame, &width, &height, NULL);
     if (!valid)
         fprintf(stderr, "相机未返回完整、可解码的 JPEG，未保存。\n");
     bool saved = valid && save_jpeg(file, &frame);

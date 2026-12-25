@@ -1,6 +1,8 @@
 #include "ptz.h"
 
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -40,6 +42,8 @@ void ptz_help(FILE *out)
           "    聚焦  focus-in (+) focus-out (-)    光圈  iris-open iris-close\n"
           "    150～1000 毫秒后发停止指令。速度 1～100，默认 50。\n"
           "    方向可分别指定水平、垂直速度，例如 ./ipc ptz up-right 250 20 30\n"
+          "  ./ipc ptz hold zoom-in|zoom-out|focus-in|focus-out\n"
+          "    上位机管道控制：每 100 毫秒写 +，松开写 -。400 毫秒无心跳或断开即停。\n"
           "  ./ipc ptz stop                    停止控制\n"
           "  ./ipc ptz autofocus               辅助聚焦\n"
           "  ./ipc ptz light                   灯光\n"
@@ -60,9 +64,17 @@ static bool number(const char *p, int min, int max, int *out)
     return true;
 }
 
+static int64_t monotonic_ms(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
 bool ptz_parse(int argc, char **argv, struct ptz_request *req)
 {
     const char *name;
+    bool hold = false;
     if (argc == 2 && !strcmp(argv[1], "stop")) {
         name = "stop";
     } else if (argc == 4 && !strcmp(argv[1], "zoom")) {
@@ -70,7 +82,8 @@ bool ptz_parse(int argc, char **argv, struct ptz_request *req)
         else if (!strcmp(argv[2], "out")) name = "zoom-out";
         else return false;
     } else if (argc >= 3 && !strcmp(argv[1], "ptz")) {
-        name = argv[2];
+        hold = argc == 4 && !strcmp(argv[2], "hold");
+        name = hold ? argv[3] : argv[2];
     } else return false;
 
     const struct action *a = NULL;
@@ -81,7 +94,15 @@ bool ptz_parse(int argc, char **argv, struct ptz_request *req)
         }
     }
     if (!a) return false;
-    *req = (struct ptz_request){a->code, DEFAULT_SPEED, DEFAULT_SPEED, 0};
+    *req = (struct ptz_request){
+        .cmd = a->code, .speed_h = DEFAULT_SPEED, .speed_v = DEFAULT_SPEED, .hold = hold
+    };
+    if (hold) {
+        req->hold_since = monotonic_ms();
+        if (req->hold_since < 0) return false;
+        return !strcmp(name, "zoom-in") || !strcmp(name, "zoom-out")
+            || !strcmp(name, "focus-in") || !strcmp(name, "focus-out");
+    }
     switch (a->kind) {
     case STOP:
         return argc == 2 || argc == 3;
@@ -122,6 +143,80 @@ static bool stop_ptz(struct session *s)
     }
     fprintf(stderr, "警告：未收到停止确认！请立即检查网线，用 ./ipc ptz stop 或 Web 端停止。\n");
     return false;
+}
+
+// stdin 为 GUI 的单向控制管道。心跳只延长许可，不重复发送启动动作。
+enum control { PRESSED, RELEASED, PIPE_CLOSED, EXPIRED, BAD_INPUT };
+enum { HEARTBEAT_MS = 400, START_ACK_MS = 180 };
+
+static enum control hold_event(int timeout_ms, const volatile sig_atomic_t *interrupted)
+{
+    struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+    // 先把缓冲区读完。快速点击的 "+-"、已关闭的管道都不能误启动镜头。
+    for (int i = 0; i < 8 && !*interrupted; ++i) {
+        int n = poll(&input, 1, i ? 0 : timeout_ms);
+        if (n == 0) return i ? PRESSED : EXPIRED;
+        if (n < 0 || (input.revents & (POLLERR | POLLNVAL))) return BAD_INPUT;
+        char buf[64];
+        ssize_t size = read(STDIN_FILENO, buf, sizeof buf);
+        if (size == 0) return PIPE_CLOSED;
+        if (size < 0) return BAD_INPUT;
+        for (ssize_t j = 0; j < size; ++j) {
+            if (buf[j] == '-') return RELEASED;
+            if (buf[j] != '+') return BAD_INPUT;
+        }
+    }
+    return BAD_INPUT;
+}
+
+static bool hold_lens(struct session *s, const struct ptz_request *req,
+                      const volatile sig_atomic_t *interrupted)
+{
+    struct stat st;
+    if (fstat(STDIN_FILENO, &st) || !(S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) {
+        fputs("长按模式需要上位机控制管道。\n", stderr);
+        return false;
+    }
+    // 长时间网络预检可能积压过时的按下信号，必须等待新的心跳才能启动。
+    int64_t ready = monotonic_ms();
+    if (ready < 0) return false;
+    enum control event = hold_event(HEARTBEAT_MS, interrupted);
+    if (event == PRESSED && ready - req->hold_since >= HEARTBEAT_MS)
+        event = hold_event(HEARTBEAT_MS, interrupted);
+    if (event == RELEASED || event == PIPE_CLOSED) {
+        puts("LENS_SKIPPED");
+        return true;
+    }
+    if (event != PRESSED || *interrupted) {
+        fputs("未收到有效按住信号，镜头未启动。\n", stderr);
+        return false;
+    }
+
+    // 启动等待也计入首个心跳周期。无论该次应答是否收到，都必须尝试停止。
+    int64_t start = monotonic_ms();
+    if (start < 0) return false;
+    bool started = camera_ptz(s, req->cmd, req->speed_h, req->speed_v, START_ACK_MS);
+    if (started) {
+        puts("LENS_STARTED");
+        fflush(stdout);
+    }
+    event = EXPIRED;
+    if (started) {
+        int64_t elapsed = monotonic_ms() - start;
+        if (elapsed >= 0 && elapsed < HEARTBEAT_MS) {
+            event = hold_event(HEARTBEAT_MS - (int)elapsed, interrupted);
+            while (event == PRESSED && !*interrupted)
+                event = hold_event(HEARTBEAT_MS, interrupted);
+        }
+    }
+    if (!stop_ptz(s)) return false;
+    if (!started || *interrupted || event != RELEASED) {
+        fputs(started && event == EXPIRED ? "镜头心跳超时，已收到停止确认。\n"
+                                         : "镜头控制中断或启动未确认，已收到停止确认。\n", stderr);
+        return false;
+    }
+    puts("LENS_STOPPED");
+    return true;
 }
 
 static bool pulse(struct session *s, const struct ptz_request *req, const char *name,
@@ -174,7 +269,9 @@ bool ptz_run(struct session *s, const struct ptz_request *req,
     bool ok = false;
     if (!*interrupted && camera_unlocked(s) && !*interrupted) {
         if (a->kind == MOVE || a->kind == LENS) {
-            if (req->ms >= 150 && req->ms <= 1000)
+            if (req->hold)
+                ok = hold_lens(s, req, interrupted);
+            else if (req->ms >= 150 && req->ms <= 1000)
                 ok = pulse(s, req, a->name, interrupted);
         } else {
             // 预置位、复位等是单次操作。调用预置位可能发起自动定位。

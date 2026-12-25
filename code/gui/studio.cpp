@@ -8,9 +8,10 @@ QString cleanText(QString s)
 }
 }
 
-Studio::Studio(const QString &path):ipc(path),root(QFileInfo(path).absolutePath())
+Studio::Studio(const QString &path,QString interfaceName):ipc(path),root(QFileInfo(path).absolutePath()),cameraInterface(interfaceName)
 {
     build();
+    setupLens();
     setupMedia();
     updateMedia();
     qApp->installEventFilter(this);
@@ -53,6 +54,9 @@ Studio::Studio(const QString &path):ipc(path),root(QFileInfo(path).absolutePath(
 
 Studio::~Studio(){
     qApp->removeEventFilter(this);
+    closing=true;
+    cancelLens();
+    if(lens.state()!=QProcess::NotRunning)lens.waitForFinished(20000);
     if(motor.state()!=QProcess::NotRunning){
         motor.write("SQ",2);motor.closeWriteChannel();motor.waitForFinished(1000);
     }
@@ -158,25 +162,6 @@ void Studio::updateClock()
     }
 }
 
-void Studio::pulse(QString cmd)
-{
-    const bool stop=cmd=="stop";
-    if(movingLens&&!stop)return;
-    QStringList args{"ptz",cmd};
-    if(!stop){
-        movingLens=true;
-        for(auto *b:lensButtons)b->setEnabled(false);
-        if(cmd!="autofocus")args<<step->currentText().section(' ',0,0);
-    }
-    run(args,[this,stop](bool ok,const QString &s){
-        if(!stop){
-            movingLens=false;
-            for(auto *b:lensButtons)b->setEnabled(true);
-        }
-        report(s,!ok);
-    });
-}
-
 void Studio::connectMotor()
 {
     if(armed||port->currentIndex()<0||closing)return;
@@ -189,6 +174,8 @@ void Studio::connectMotor()
 void Studio::press(char d,bool keyboard)
 {
     if(!armed||closing||!isActiveWindow()||QApplication::activeModalWidget()||direction==d)return;
+    if(af.active||followFocus||focusGate.pending()||pendingLens||panAfterStop)cancelLens();
+    watchReference={};
     if(direction)release();
     direction=d;keyHeld=keyboard;
     arrows.value(d)->setDown(true);
@@ -199,9 +186,10 @@ void Studio::release(char d)
 {
     if(d && direction!=d)return;
     heartbeat.stop();
-    if(armed)motor.write("S",1);
+    const bool stopped=armed && motor.write("S",1)==1;
     if(direction)arrows.value(direction)->setDown(false);
     direction=0;keyHeld=false;
+    if(d && stopped)requestFocus(false,true);
 }
 void Studio::disarm()
 {
@@ -212,6 +200,7 @@ void Studio::disarm()
 }
 void Studio::motorEnded()
 {
+    focusGate.cancel();panAfterStop=false;
     armed=false;release();pad->setEnabled(false);
     portState->setText("未连接");armBtn->setText("连接");
     port->setEnabled(true);interval->setEnabled(true);armBtn->setEnabled(port->currentIndex()>=0);
@@ -224,11 +213,20 @@ void Studio::motorEnded()
 
 bool Studio::eventFilter(QObject *o,QEvent *event)
 {
-    Q_UNUSED(o);
-    if(!armed)return false;
     auto t=event->type();
-    if(t==QEvent::ApplicationDeactivate||(t==QEvent::WindowDeactivate && o==this)
-       ||(t==QEvent::Hide && o==this))release();
+    if(t==QEvent::ApplicationDeactivate || ((t==QEvent::WindowDeactivate||t==QEvent::Hide)&&o==this)){
+        cancelLens();
+        if(armed)release();
+    }
+    if((held||af.active||followFocus||pendingLens||panAfterStop||focusGate.pending()) && t==QEvent::KeyPress){
+        auto key=static_cast<QKeyEvent*>(event)->key();
+        if(key==Qt::Key_Escape||key==Qt::Key_Space){
+            cancelLens();
+            if(armed)release();
+            return true;
+        }
+    }
+    if(!armed)return false;
     if(t!=QEvent::KeyPress && t!=QEvent::KeyRelease)return false;
     auto *e=static_cast<QKeyEvent*>(event);
     char d=0;
@@ -258,7 +256,7 @@ bool Studio::eventFilter(QObject *o,QEvent *event)
 
 void Studio::showActivity()
 {
-    release();
+    cancelLens();release();
     QDialog dlg(this);dlg.setWindowTitle("本次运行记录");dlg.resize(750,470);
     auto *v=new QVBoxLayout(&dlg);auto *t=new QPlainTextEdit;
     t->setReadOnly(true);t->setPlainText(activity.join("\n\n"));t->moveCursor(QTextCursor::End);
@@ -269,7 +267,7 @@ void Studio::showActivity()
 
 void Studio::showLibrary()
 {
-    release();
+    cancelLens();release();
     QDialog dlg(this);dlg.setWindowTitle("影像库");dlg.resize(835,510);
     auto *layout=new QVBoxLayout(&dlg);auto *tabs=new QTabBar;
     tabs->addTab("照片");tabs->addTab("录像");tabs->setExpanding(false);layout->addWidget(tabs);
@@ -313,7 +311,7 @@ void Studio::requestClose()
 {
     if(closing)return;
     closing=true;follow=Idle;resume=false;
-    disarm();stopMedia();
+    cancelLens();disarm();stopMedia();
     // Only cancel disposable checks. Let photo, timed lens stop and muxer finish.
     for(auto *job:findChildren<QProcess*>(QString(),Qt::FindDirectChildrenOnly))
         if(job->property("readOnlyProbe").toBool() && job->state()==QProcess::Running)job->kill();
@@ -322,17 +320,17 @@ void Studio::requestClose()
 }
 void Studio::shutdownCheck()
 {
-    if(closing&&!jobs&&mode==Idle&&motor.state()==QProcess::NotRunning)
+    if(closing&&!jobs&&!movingLens&&mode==Idle&&motor.state()==QProcess::NotRunning)
         QTimer::singleShot(0,this,[this]{close();});
 }
 void Studio::closeEvent(QCloseEvent *e)
 {
     if(closing){
-        if(!jobs&&mode==Idle&&motor.state()==QProcess::NotRunning)e->accept();
+        if(!jobs&&!movingLens&&mode==Idle&&motor.state()==QProcess::NotRunning)e->accept();
         else e->ignore();
         return;
     }
-    release();e->ignore();
+    cancelLens();release();e->ignore();
     if(mode==Record && QMessageBox::question(this,"结束录像","停止录制并保存文件后退出？",
             QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
     requestClose();

@@ -64,7 +64,7 @@ static bool prepare(struct session *s)
     return true;
 }
 
-bool auth_load(struct session *s, bool prompt)
+static bool load_secret(struct session *s, bool prompt, bool require_file)
 {
     FILE *f = stdin;
     char path[PATH_MAX];
@@ -84,10 +84,25 @@ bool auth_load(struct session *s, bool prompt)
             return false;
         }
     }
+    // A hold worker reserves stdin for heartbeats, never for a password.
+    if (require_file && f == stdin) {
+        fprintf(stderr, "请先运行 ./ipc passwd save 保存相机凭据。\n");
+        return false;
+    }
     bool ok = read_secret(f, s->password, sizeof s->password, "相机 Web 密码");
     if (f != stdin) fclose(f);
     if (!ok) fprintf(stderr, "未读取有效密码，可用 ./ipc passwd save 重新保存。\n");
     return ok && prepare(s);
+}
+
+bool auth_load(struct session *s, bool prompt)
+{
+    return load_secret(s, prompt, false);
+}
+
+bool auth_saved_only(struct session *s)
+{
+    return load_secret(s, false, true);
 }
 
 bool auth_save(struct session *s)

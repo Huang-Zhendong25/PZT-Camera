@@ -17,7 +17,7 @@ struct mpp_preview {
     GstSample *sample;
     GstVideoFrame map;
     const AVCodecParameters *cp;
-    bool annex_b, mapped, started;
+    bool annex_b, mapped, started, luma;
     int w, h;
     int64_t last_output;
 };
@@ -71,7 +71,7 @@ static bool configure_source(struct mpp_preview *mp, bool avc)
     return true;
 }
 
-struct mpp_preview *mpp_preview_open(const AVCodecParameters *cp, int w, int h)
+static struct mpp_preview *open_decoder(const AVCodecParameters *cp, int w, int h, bool luma)
 {
     bool avc = cp->codec_id == AV_CODEC_ID_H264;
     const char *sw = getenv("IPC_PREVIEW_SOFTWARE");
@@ -82,17 +82,21 @@ struct mpp_preview *mpp_preview_open(const AVCodecParameters *cp, int w, int h)
     struct mpp_preview *mp = calloc(1, sizeof *mp);
     if (!mp) return NULL;
     mp->cp = cp;
+    mp->luma = luma;
     mp->last_output = av_gettime_relative();
     mp->w = w;
     mp->h = h;
     /* Hardware plugin does colour conversion/resize. Bound both queues.
      * Drop decoded frames only; arbitrary compressed drops corrupt a GOP. */
-    char desc[512];
+    char desc[512], output[128];
+    if (luma)
+        strcpy(output, "format=NV12 ! video/x-raw,format=NV12");
+    else
+        snprintf(output, sizeof output, "format=BGRx width=%d height=%d ! video/x-raw,format=BGRx", w, h);
     snprintf(desc, sizeof desc,
         "appsrc name=source is-live=true do-timestamp=true format=time block=false ! "
-        "%s config-interval=-1 ! mppvideodec format=BGRx width=%d height=%d ! "
-        "video/x-raw,format=BGRx ! appsink name=sink max-buffers=1 drop=true "
-        "sync=false enable-last-sample=false wait-on-eos=false", avc ? "h264parse" : "h265parse", w,h);
+        "%s config-interval=-1 ! mppvideodec %s ! appsink name=sink max-buffers=1 drop=true "
+        "sync=false enable-last-sample=false wait-on-eos=false", avc ? "h264parse" : "h265parse", output);
     GError *err = NULL;
     mp->pipeline = gst_parse_launch(desc, &err);
     if (err) { g_error_free(err); goto fail; }
@@ -107,6 +111,16 @@ struct mpp_preview *mpp_preview_open(const AVCodecParameters *cp, int w, int h)
 fail:
     mpp_preview_close(mp);
     return NULL;
+}
+
+struct mpp_preview *mpp_preview_open(const AVCodecParameters *cp, int w, int h)
+{
+    return open_decoder(cp, w, h, false);
+}
+
+struct mpp_preview *mpp_luma_open(const AVCodecParameters *cp)
+{
+    return open_decoder(cp, cp->width, cp->height, true);
 }
 
 int mpp_preview_decode(struct mpp_preview *mp, const AVPacket *pkt,
@@ -141,7 +155,7 @@ int mpp_preview_decode(struct mpp_preview *mp, const AVPacket *pkt,
 
     GstVideoInfo info;
     if (!gst_video_info_from_caps(&info, gst_sample_get_caps(mp->sample)) ||
-        GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_BGRx ||
+        GST_VIDEO_INFO_FORMAT(&info) != (mp->luma ? GST_VIDEO_FORMAT_NV12 : GST_VIDEO_FORMAT_BGRx) ||
         GST_VIDEO_INFO_WIDTH(&info) != mp->w || GST_VIDEO_INFO_HEIGHT(&info) != mp->h)
         return -1;
     if (!gst_video_frame_map(&mp->map, &info, gst_sample_get_buffer(mp->sample), GST_MAP_READ))
@@ -149,7 +163,7 @@ int mpp_preview_decode(struct mpp_preview *mp, const AVPacket *pkt,
     mp->mapped = true;
     *pixels = GST_VIDEO_FRAME_PLANE_DATA(&mp->map, 0);
     *pitch = GST_VIDEO_FRAME_PLANE_STRIDE(&mp->map, 0);
-    if (!*pixels || *pitch < mp->w * 4) return -1;
+    if (!*pixels || *pitch < mp->w * (mp->luma ? 1 : 4)) return -1;
     mp->last_output = av_gettime_relative();
     return 1;
 }

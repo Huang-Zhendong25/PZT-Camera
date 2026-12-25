@@ -54,6 +54,8 @@ test-ui:
 	cmake -S gui -B ../test_code/.build-ui -DCMAKE_BUILD_TYPE=Release -DBUILD_GUI_TESTS=ON
 	cmake --build ../test_code/.build-ui --target studio_test --parallel 3
 	timeout 45s ../test_code/.build-ui/studio_test
+	timeout 22s ../test_code/.build-ui/studio_test --focus-scene
+	timeout 30s ../test_code/.build-ui/studio_test --af-motion
 
 test-preview-hw:
 	python3 ../test_code/preview_hw.py

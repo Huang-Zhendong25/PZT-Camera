@@ -45,6 +45,8 @@ static void usage(FILE *out)
 
 struct media {
     unsigned seconds, outputs;
+    bool focus;
+    unsigned x, y;
     int channel;
     const char *file;
 };
@@ -112,18 +114,32 @@ static bool run_media(struct session *s, const struct media *m)
         else
             snprintf(urls[i], sizeof urls[i], "rtsp://%s:%d/stream_%d", camera.ip, port, i);
     }
-    bool ok = !interrupted && video_run(m->channel < 0 ? NULL : urls[m->channel],
-              m->outputs ? urls[1] : NULL, m->file, m->seconds, m->outputs, &interrupted);
+    bool ok = false;
+    if (!interrupted && m->focus)
+        ok = video_focus_stream(urls[0], m->x, m->y, &interrupted);
+    else if (!interrupted)
+        ok = video_run(m->channel < 0 ? NULL : urls[m->channel],
+                       m->outputs ? urls[1] : NULL, m->file, m->seconds, m->outputs, &interrupted);
     OPENSSL_cleanse(urls, sizeof urls);
     OPENSSL_cleanse(encoded, sizeof encoded);
     return ok;
 }
 
+static bool focus_coord(const char *arg, unsigned *out)
+{
+    if (!*arg || arg[strspn(arg, "0123456789")]) return false;
+    unsigned long n = strtoul(arg, NULL, 10);
+    if (n > 10000) return false;
+    *out = (unsigned)n;
+    return true;
+}
+
 int main(int argc, char **argv)
 {
-    enum { CHECK, INFO, PHOTO, PTZ, CLOCK, TEMP, SAVE, CHANGE, CONFIG, MEDIA } op;
+    enum { CHECK, INFO, PHOTO, SAMPLE, PTZ, CLOCK, TEMP, SAVE, CHANGE, CONFIG, MEDIA } op;
     struct media media = {0};
     struct ptz_request req;
+    unsigned x = 0, y = 0;
     const char *clock_arg = NULL;
     if (argc < 2) goto invalid;
     const char *cmd = argv[1];
@@ -151,6 +167,13 @@ int main(int argc, char **argv)
     else if ((argc == 2 || argc == 3) && !strcmp(cmd,"photo")) {
         if (argc == 3 && (!*argv[2] || *argv[2] == '-')) goto invalid;
         op = PHOTO;
+    } else if (argc == 4 && !strcmp(cmd, "focus-sample")) {
+        if (!focus_coord(argv[2], &x) || !focus_coord(argv[3], &y)) goto invalid;
+        op = SAMPLE;
+    } else if (argc == 4 && !strcmp(cmd, "focus-stream")) {
+        if (!focus_coord(argv[2], &media.x) || !focus_coord(argv[3], &media.y)) goto invalid;
+        media.focus = true;
+        op = MEDIA;
     } else if (argc >= 3 && !strcmp(cmd,"config")) op = CONFIG;
     else if (!strcmp(cmd,"record") || !strcmp(cmd,"preview")) {
         if (!media_args(&media,argc,argv)) goto invalid;
@@ -170,12 +193,15 @@ int main(int argc, char **argv)
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return 1;
     struct session s = {0};
     bool ok = false;
-    if (op != CHECK && op != PHOTO && !auth_load(&s, op == SAVE)) goto done;
+    if (op == PTZ && req.hold) {
+        if (!auth_saved_only(&s)) goto done;
+    } else if (op != CHECK && op != PHOTO && op != SAMPLE && !auth_load(&s, op == SAVE)) goto done;
     if (interrupted || !camera_check(op == CHECK) || interrupted) goto done;
     switch (op) {
     case CHECK: ok = true; break;
     case INFO: ok = camera_info(&s); break;
     case PHOTO: ok = take_photo(argc == 3 ? argv[2] : NULL); break;
+    case SAMPLE: ok = focus_sample(x, y); break;
     case PTZ: ok = ptz_run(&s, &req, &interrupted); break;
     case CLOCK: ok = camera_clock(&s, clock_arg); break;
     case TEMP: ok = camera_temperature(&s); break;

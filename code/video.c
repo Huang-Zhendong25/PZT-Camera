@@ -49,7 +49,12 @@ struct job {
 static socklen_t endpoint(struct sockaddr_un *addr)
 {
     addr->sun_family = AF_UNIX;
-    int len = snprintf(addr->sun_path+1, sizeof addr->sun_path-1, "ipc.video.%u",
+#ifdef IPC_TEST_LOOPBACK
+#define VIDEO_ENDPOINT "ipc.test.video.%u"
+#else
+#define VIDEO_ENDPOINT "ipc.video.%u"
+#endif
+    int len = snprintf(addr->sun_path+1, sizeof addr->sun_path-1, VIDEO_ENDPOINT,
                        (unsigned)getuid());
     return (socklen_t)(offsetof(struct sockaddr_un, sun_path)+1+len);
 }
@@ -115,6 +120,115 @@ static int input_open(struct job *j, const char *url, AVFormatContext **in)
         fprintf(stderr, "打开视频流失败 (%s)，请检查相机连接与 RTSP 认证。\n",
                 av_err2str(rc));
     return rc;
+}
+
+#ifdef IPC_GSTREAMER
+static unsigned focus_origin(unsigned coord, unsigned total)
+{
+    unsigned span = total / 4;
+    unsigned center = (coord * total + 5000U) / 10000U;
+    unsigned start = center > span / 2 ? center - span / 2 : 0;
+    return start > total - span ? total - span : start;
+}
+
+/* Never queue focus frames behind a stalled reader. A partially written
+ * frame cannot be dropped in a byte stream, so terminate on backpressure. */
+static bool focus_write(struct job *j, int fd, const uint8_t *buf, size_t len)
+{
+    int64_t end = av_gettime_relative() + 150000;
+    while (len && !stopping(j) && av_gettime_relative() < end) {
+        ssize_t n = write(fd, buf, len);
+        if (n > 0) {
+            buf += n;
+            len -= (size_t)n;
+        } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+            struct pollfd p = {.fd = fd, .events = POLLOUT};
+            if (poll(&p, 1, 20) < 0 && errno != EINTR) break;
+        } else break;
+    }
+    return !len;
+}
+
+static bool focus_frames(struct job *j, const char *url, unsigned x, unsigned y, int fd)
+{
+    AVFormatContext *in = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    struct mpp_preview *mp = NULL;
+    uint8_t *frame = NULL;
+    int64_t next = 0;
+    int idx = input_open(j, url, &in);
+    if (idx < 0 || !pkt) goto done;
+    AVCodecParameters *cp = in->streams[idx]->codecpar;
+    if (cp->width < 64 || cp->height < 64 || cp->width > 8000 || cp->height > 8000) goto done;
+    mp = mpp_luma_open(cp);
+    if (!mp) goto done;
+    unsigned w = cp->width / 4, h = cp->height / 4;
+    unsigned left = focus_origin(x, cp->width), top = focus_origin(y, cp->height);
+    size_t len = 20 + (size_t)w*h;
+    frame = malloc(len);
+    if (!frame) goto done;
+    uint32_t shape[2] = {htole32(w), htole32(h)};
+    memcpy(frame, "AFY1", 4);
+    memcpy(frame + 4, shape, 8);
+
+    j->timeout = av_gettime_relative() + 5*SEC;
+    while (!interrupt_io(j)) {
+        av_packet_unref(pkt);
+        if (av_read_frame(in, pkt) < 0) break;
+        if (pkt->stream_index != idx) continue;
+        const uint8_t *luma = NULL;
+        int pitch = 0;
+        int rc = mpp_preview_decode(mp, pkt, &luma, &pitch);
+        if (rc < 0) break;
+        if (!rc) continue;
+        struct timespec ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &ts)) break;
+        int64_t now = ts.tv_sec * SEC + ts.tv_nsec / 1000;
+        j->timeout = av_gettime_relative() + 2*SEC;
+        if (now < next) continue;
+        next = now + SEC/20;
+        uint64_t stamp = htole64(now / 1000);
+        memcpy(frame + 12, &stamp, 8);
+        for (unsigned row = 0; row < h; ++row)
+            memcpy(frame + 20 + row*w, luma + (size_t)(top+row)*pitch + left, w);
+        if (!focus_write(j, fd, frame, len)) break;
+    }
+done:
+    free(frame);
+    mpp_preview_close(mp);
+    av_packet_free(&pkt);
+    avformat_close_input(&in);
+    return next && stopping(j);
+}
+#endif
+
+bool video_focus_stream(const char *url, unsigned x, unsigned y, volatile sig_atomic_t *interrupted)
+{
+    if (!url || !interrupted || x > 10000 || y > 10000) return false;
+#ifdef IPC_GSTREAMER
+    /* This worker belongs to the GUI, never bind the record/preview stop
+     * socket. Keep stray decoder diagnostics out of its private data pipe. */
+    int fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (fd < 0) return false;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+        dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+        close(fd);
+        return false;
+    }
+    struct job j = {.control = -1, .parent = getppid(), .signal = interrupted,
+                    .end = av_gettime_relative() + 25*SEC};
+    int level = av_log_get_level();
+    av_log_set_level(AV_LOG_QUIET);
+    avformat_network_init();
+    bool ok = focus_frames(&j, url, x, y, fd);
+    avformat_network_deinit();
+    av_log_set_level(level);
+    close(fd);
+    return ok;
+#else
+    return false;
+#endif
 }
 
 static bool default_recording(char *path, size_t cap)
