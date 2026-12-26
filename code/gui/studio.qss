@@ -50,3 +50,9 @@ QSpinBox::up-button:hover,QSpinBox::down-button:hover { background:#d7eaee; }
 QPushButton[role=dir],QPushButton[role=stop] {min-height:42px; max-height:42px; min-width:60px; border-radius:10px;}
 QPushButton#preview,QPushButton#record,QPushButton#photo { min-height:29px; font-size:15px; }
 QPushButton#zoom-in,QPushButton#zoom-out,QPushButton#focus-in,QPushButton#focus-out { min-height:23px; }
+
+QListWidget#topics { padding:5px; }
+QListWidget#topics::item { padding-left:9px; border:none; border-radius:7px; }
+QListWidget#topics::item:hover { background:#f2f7fa; }
+QListWidget#topics::item:selected { background:#dff4f3; color:#086669; font-weight:bold; }
+QPushButton#zoom-in:pressed,QPushButton#zoom-out:pressed,QPushButton#focus-in:pressed,QPushButton#focus-out:pressed { background:#beeae7; border-color:#087c81; color:#055b60; }

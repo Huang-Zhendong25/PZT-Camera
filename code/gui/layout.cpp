@@ -27,7 +27,7 @@ QComboBox* choice(QString name,QStringList values){
 QWidget *Studio::makeTop()
 {
     auto *w=box("top");
-    auto *row=new QHBoxLayout(w);row->setContentsMargins(22,13,20,13);row->setSpacing(14);
+    auto *row=new QHBoxLayout(w);row->setContentsMargins(22,13,20,13);row->setSpacing(9);
     auto *brand=textLabel("");
     QPixmap logo(":/logo.png");
     auto mark=logo.scaledToWidth(364,Qt::SmoothTransformation);mark.setDevicePixelRatio(2);
@@ -41,6 +41,12 @@ QWidget *Studio::makeTop()
     row->addWidget(checkBtn);row->addWidget(rule(true));
     auto *library=button("library"," 影像库","folder","tool");row->addWidget(library);
     settingsBtn=button("settings"," 设备设置","settings","tool");row->addWidget(settingsBtn);
+    auto *guide=button("help"," 帮助","help","tool");
+    guide->setToolTip("使用帮助    F1");
+    row->addWidget(guide);
+    connect(guide,&QPushButton::clicked,this,&Studio::showHelp);
+    auto *helpKey=new QShortcut(QKeySequence(Qt::Key_F1),this);
+    connect(helpKey,&QShortcut::activated,guide,&QPushButton::click);
     auto *screen=button("fullscreen","","screen","tool");screen->setToolTip("切换全屏    F11");
     row->addWidget(screen);
     connect(checkBtn,&QPushButton::clicked,this,[this]{pollDevices(true);});

@@ -21,7 +21,7 @@ endif
 HW_SRC := mpp_preview.c
 endif
 SRC := main.c camera.c photo.c auth.c ptz.c settings.c video.c gimbal.c gimbal_keys.c gimbal_window.c $(HW_SRC)
-HDR := camera.h auth.h ptz.h settings.h video.h gimbal.h gimbal_keys.h mpp_preview.h
+HDR := camera.h auth.h ptz.h settings.h image_fields.h video.h gimbal.h gimbal_keys.h mpp_preview.h
 OBJ := $(SRC:.c=.o) device.o
 
 .PHONY: all clean test test-video

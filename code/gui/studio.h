@@ -130,6 +130,7 @@ private:
     void evaluateFocus(const QImage &);
     bool focusSafe();
     void finishFocus(QString status={}, bool error=false);
+    void showHelp();
     void connectMotor();
     void press(char d,bool keyboard=false);
     void release(char d=0);

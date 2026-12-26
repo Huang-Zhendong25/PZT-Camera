@@ -30,7 +30,7 @@ static void usage(FILE *out)
           "               [--view hdmi|web|both]    录制原始视频流，默认不预览\n"
           "  ./ipc record stop                      另一终端通知结束录像\n"
           "  ./ipc preview [hdmi|web|both]          辅码流预览，默认 hdmi\n"
-          "  ./ipc config photo|main|sub|image      读取分辨率和当前参数\n"
+          "  ./ipc config photo|main|sub|image|advanced  读取当前参数\n"
           "  ./ipc config photo size=2160x2160 quality=3 --apply\n"
           "  ./ipc config main fps=15 bitrate=6144 gop=50 --apply\n"
           "  ./ipc config image contrast=128 --apply\n"

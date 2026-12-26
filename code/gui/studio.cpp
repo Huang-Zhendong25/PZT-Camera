@@ -265,48 +265,6 @@ void Studio::showActivity()
     v->addWidget(b,0,Qt::AlignRight);dlg.exec();
 }
 
-void Studio::showLibrary()
-{
-    cancelLens();release();
-    QDialog dlg(this);dlg.setWindowTitle("影像库");dlg.resize(835,510);
-    auto *layout=new QVBoxLayout(&dlg);auto *tabs=new QTabBar;
-    tabs->addTab("照片");tabs->addTab("录像");tabs->setExpanding(false);layout->addWidget(tabs);
-    auto *table=new QTableWidget(0,3);table->setObjectName("files");table->setShowGrid(false);
-    table->setHorizontalHeaderLabels({"文件名","保存时间","大小"});
-    table->verticalHeader()->hide();table->verticalHeader()->setDefaultSectionSize(38);
-    table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
-    table->setColumnWidth(1,195);table->setColumnWidth(2,118);
-    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table->setSelectionMode(QAbstractItemView::SingleSelection);
-    table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    layout->addWidget(table);
-    auto *h=new QHBoxLayout;auto *folder=textLabel("","muted");folder->setWordWrap(true);
-    auto *open=button("open","打开文件夹","folder");h->addWidget(folder,1);h->addWidget(open);layout->addLayout(h);
-    auto refresh=[=](int video){
-        QDir dir(root+(video?"/videos":"/photos"));
-        auto files=dir.entryInfoList(video?QStringList{"*.mkv"}:QStringList{"*.jpeg","*.jpg"},
-                                     QDir::Files|QDir::NoSymLinks,QDir::Time);
-        table->setRowCount(0);table->setRowCount(files.size());
-        for(int i=0;i<files.size();++i){
-            auto f=files.at(i);
-            auto *name=new QTableWidgetItem(f.fileName());name->setData(Qt::UserRole,f.absoluteFilePath());
-            table->setItem(i,0,name);
-            table->setItem(i,1,new QTableWidgetItem(f.lastModified().toString("yyyy-MM-dd HH:mm:ss")));
-            table->setItem(i,2,new QTableWidgetItem(QLocale().formattedDataSize(f.size())));
-        }
-        folder->setText(QString("%1 项   ·   %2").arg(files.size()).arg(dir.path()));
-        open->setEnabled(dir.exists());open->setProperty("folder",dir.path());
-    };
-    refresh(0);
-    connect(tabs,&QTabBar::currentChanged,&dlg,refresh);
-    auto launch=[&dlg](const QString &file){
-        if(!QDesktopServices::openUrl(QUrl::fromLocalFile(file)))
-            QMessageBox::information(&dlg,"影像库","未找到可用的关联程序，请直接访问文件夹。");
-    };
-    connect(open,&QPushButton::clicked,&dlg,[=]{launch(open->property("folder").toString());});
-    connect(table,&QTableWidget::cellDoubleClicked,&dlg,[=](int i,int){launch(table->item(i,0)->data(Qt::UserRole).toString());});
-    dlg.exec();
-}
 void Studio::requestClose()
 {
     if(closing)return;

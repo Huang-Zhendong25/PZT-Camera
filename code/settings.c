@@ -1,4 +1,6 @@
 #include "settings.h"
+#include "image_fields.h"
+#include <limits.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,7 +10,7 @@
 static int number(json_object *j, const char *key)
 {
     json_object *v = json_object_object_get(j, key);
-    return json_object_is_type(v, json_type_int) ? json_object_get_int(v) : -1;
+    return json_object_is_type(v, json_type_int) ? json_object_get_int(v) : INT_MIN;
 }
 
 static void add(json_object *obj, const char *name, int n)
@@ -88,27 +90,11 @@ bool camera_clock(struct session *s, const char *value)
     return ok;
 }
 
-enum { MAIN = 0, SUB = 1, PHOTO = 255, IMAGE = -1 };
-struct param {
-    const char *arg;
-    const char *field;
-    int low, high;
-};
-static const struct param video[] = {
-    {"fps","frame_rate",1,240}, {"bitrate","bitrate",1,1000000},
-    {"gop","gop",1,65535}, {"rc","rc_mode",0,1}, {"profile","encode_profile",0,2},
-    {"codec","encode_type",1,6}, {0}
-};
-static const struct param image[] = {
-    {"brightness","brightness",0,255}, {"contrast","contrast",0,255},
-    {"sharpness","sharpness",0,255}, {"saturation","saturation",0,255},
-    {"hue","hue",0,255}, {"gamma","gamma",0,255},
-    {"ae","auto_exposureEx",0,1}, {"awb","auto_awb",0,1}, {0}
-};
-static const struct param photo[] = {{"quality","encode_profile",0,5}, {0}};
+enum { MAIN = 0, SUB = 1, PHOTO = 255, IMAGE = -1, ADVANCED = -2 };
 
 static json_object *get_settings(struct session *s, int channel)
 {
+    if (channel == ADVANCED) return camera_json(s, "getImageAdjustmentEx", NULL);
     if (channel == IMAGE) return camera_json(s, "getImageAdjustment", NULL);
     json_object *req = json_object_new_object();
     add(req, "channel", channel);
@@ -142,35 +128,64 @@ static bool resolutions(json_object *j, const char *want, json_object *dst)
     return false;
 }
 
+static int frame_limit(json_object *j)
+{
+    json_object *field = json_object_object_get(j, "max_framerate");
+    if (!json_object_is_type(field, json_type_int)) return 0;
+    int64_t n = json_object_get_int64(field);
+    return n > 0 && n <= INT_MAX ? (int)n : 0;
+}
+
 static void show(json_object *j, int ch, const struct param *table)
 {
-    if (ch != IMAGE) {
+    if (ch >= 0) {
         printf("channel=%d  size=%dx%d  可选分辨率", ch, number(j,"pic_width"), number(j,"pic_height"));
         resolutions(j, NULL, NULL);
         putchar('\n');
-        if (ch != PHOTO) printf("max_fps=%d  ",number(j,"max_framerate"));
+        if (ch != PHOTO) {
+            int limit = frame_limit(j);
+            if (limit) printf("max_fps=%d  ",limit);
+            else printf("max_fps=unknown  ");
+        }
     }
     for (const struct param *p = table; p->arg; ++p)
-        if (number(j,p->field) >= 0) printf("%s=%d  ",p->arg,number(j,p->field));
+        if (number(j,p->field) != INT_MIN) printf("%s=%d  ",p->arg,number(j,p->field));
     putchar('\n');
 }
 
 static bool parse_option(json_object *current, json_object *dst, const struct param *table,
                          const char *text)
 {
-    if (table != image && !strncmp(text, "size=", 5))
+    if ((table == video || table == photo) && !strncmp(text, "size=", 5))
         return !json_object_object_get(dst, "pic_width") && resolutions(current, text+5, dst);
     for (const struct param *p = table; p->arg; ++p) {
         size_t len = strlen(p->arg);
         if (strncmp(text,p->arg,len) || text[len] != '=') continue;
         const char *v = text + len + 1;
-        if (number(current,p->field) < 0 || json_object_object_get(dst,p->field)
-            || !*v || v[strspn(v,"0123456789")]) return false;
+        const int old = number(current,p->field);
+        if (old < p->low || old > p->high || json_object_object_get(dst,p->field)) return false;
+        const char *digits = v + (*v == '-' && p->low < 0);
+        if (!*digits || digits[strspn(digits,"0123456789")]) return false;
         errno = 0;
         long n = strtol(v, NULL, 10);
         if (errno || n < p->low || n > p->high) return false;
         if (!strcmp(p->arg,"codec") && n != 1 && n != 3 && n != 5 && n != 6) return false;
-        if (!strcmp(p->arg,"fps") && n > number(current,"max_framerate")) return false;
+        if (!strcmp(p->arg,"fps")) {
+            int limit = frame_limit(current);
+            if (!limit || old > limit) {
+                fprintf(stderr, "设备未返回有效的帧率上限，帧率暂不可修改。\n");
+                return false;
+            }
+            if (n > limit) {
+                fprintf(stderr, "当前通道上报的帧率上限为 %d 帧/秒，请核对相机当前设置。\n", limit);
+                return false;
+            }
+        }
+        if (!strcmp(p->arg,"exposure") || !strcmp(p->arg,"max_exposure")) {
+            const int *step = shutter_steps;
+            while (*step && *step != n) ++step;
+            if (!*step) return false;
+        }
         add(dst,p->field,(int)n);
         return true;
     }
@@ -184,8 +199,9 @@ bool camera_settings(struct session *s, int count, char **args)
     else if (!strcmp(args[0],"main")) ch = MAIN;
     else if (!strcmp(args[0],"sub")) ch = SUB;
     else if (!strcmp(args[0],"image")) ch = IMAGE;
-    else { fprintf(stderr, "可选 photo、main、sub、image。\n"); return false; }
-    const struct param *table = ch == IMAGE ? image : (ch == PHOTO ? photo : video);
+    else if (!strcmp(args[0],"advanced")) ch = ADVANCED;
+    else { fprintf(stderr, "可选 photo、main、sub、image、advanced。\n"); return false; }
+    const struct param *table = ch == ADVANCED ? advanced : ch == IMAGE ? image : ch == PHOTO ? photo : video;
     json_object *cur = get_settings(s,ch);
     if (!cur) return false;
     show(cur,ch,table);
@@ -203,8 +219,19 @@ bool camera_settings(struct session *s, int count, char **args)
         }
     }
     if (ch == IMAGE) {
-        if (number(cur,"antiDIS") < 0) goto done;
-        add(req,"antiDIS",number(cur,"antiDIS"));
+        // 基础接口要求 antiDIS，用户主动切换电子防抖时不能用原值覆盖。
+        if (!json_object_object_get(req, "antiDIS")) {
+            int dis = number(cur,"antiDIS");
+            if (dis < 0 || dis > 1) {
+                fprintf(stderr,"缺少有效的电子防抖状态，未写入图像参数。\n");
+                goto done;
+            }
+            add(req,"antiDIS",dis);
+        }
+    } else if (ch == ADVANCED) {
+        // v118 指定 ai_isp 必填。部分固件仅在基础页返回它，高级页按设备网页只传变动项。
+        int isp = number(cur,"ai_isp");
+        if (isp == 0 || isp == 1) add(req,"ai_isp",isp);
     } else {
         add(req,"channel",ch);
         // Web 抓拍页使用 channel=255 和质量 0..5，不能套用主码流的 profile 范围。
@@ -212,7 +239,9 @@ bool camera_settings(struct session *s, int count, char **args)
         if (!json_object_object_get(req,"encode_type")) add(req,"encode_type",number(cur,"encode_type"));
         fprintf(stderr,"部分编码设置可能导致设备重启或需重启后生效。\n");
     }
-    json_object *reply = camera_json(s,ch == IMAGE ? "setImageAdjustment" : "setVencConf",req);
+    const char *method = ch == IMAGE ? "setImageAdjustment" :
+                         ch == ADVANCED ? "setImageAdjustmentEx" : "setVencConf";
+    json_object *reply = camera_json(s,method,req);
     if (!reply) goto done;
     json_object_put(reply);
     puts("设备已应答，正在回读参数。");

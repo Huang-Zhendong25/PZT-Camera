@@ -22,6 +22,10 @@ static void shape(QPainter &p,const QString &s,QColor c){
         if(s=="play")p.drawPolygon(QPolygonF({{6,3},{21,12},{6,21}}));
         if(s=="record")p.drawEllipse(QPoint(12,12),8,8);
         if(s=="stop")p.drawRoundedRect(QRectF(5,5,14,14),2.7,2.7);
+    }else if(s=="help"){
+        p.drawEllipse(QPoint(12,12),9,9);
+        QPainterPath mark;mark.moveTo(9,9);mark.cubicTo(9,5.5,15.5,5.5,15.5,9);
+        mark.cubicTo(15.5,11.2,12,11,12,13.5);p.drawPath(mark);p.drawPoint(12,17);
     }else if(s=="photo"){
         p.drawPolygon(QPolygon({{2,7},{7,7},{9,4},{15,4},{17,7},{22,7},{22,20},{2,20}}));
         p.drawEllipse(QPoint(12,13),4,4);
